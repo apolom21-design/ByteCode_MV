@@ -1,0 +1,943 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Compilador a Bytecode + Máquina Virtual</title>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; padding: 0; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    
+    <script type="text/babel">
+        const { useState } = React;
+
+        // ==================== ANALIZADOR LÉXICO ====================
+        class Lexer {
+          constructor(code) {
+            this.code = code;
+            this.pos = 0;
+            this.line = 1;
+            this.col = 1;
+          }
+
+          isWhitespace(ch) {
+            return /\s/.test(ch);
+          }
+
+          isDigit(ch) {
+            return /\d/.test(ch);
+          }
+
+          isAlpha(ch) {
+            return /[a-zA-Z_]/.test(ch);
+          }
+
+          isAlnum(ch) {
+            return this.isAlpha(ch) || this.isDigit(ch);
+          }
+
+          peek() {
+            return this.code[this.pos] || '';
+          }
+
+          advance() {
+            const ch = this.code[this.pos++];
+            if (ch === '\n') {
+              this.line++;
+              this.col = 1;
+            } else {
+              this.col++;
+            }
+            return ch;
+          }
+
+          skipWhitespace() {
+            while (this.isWhitespace(this.peek())) {
+              this.advance();
+            }
+          }
+
+          skipComment() {
+            if (this.peek() === '/' && this.code[this.pos + 1] === '/') {
+              while (this.peek() && this.peek() !== '\n') {
+                this.advance();
+              }
+            }
+          }
+
+          readNumber() {
+            let num = '';
+            while (this.isDigit(this.peek())) {
+              num += this.advance();
+            }
+            return { type: 'NUMBER', value: parseInt(num), line: this.line, col: this.col };
+          }
+
+          readIdentifier() {
+            let id = '';
+            while (this.isAlnum(this.peek())) {
+              id += this.advance();
+            }
+            
+            const keywords = {
+              'if': 'IF', 'else': 'ELSE', 'while': 'WHILE',
+              'print': 'PRINT', 'var': 'VAR'
+            };
+            
+            const type = keywords[id] || 'IDENTIFIER';
+            return { type, value: id, line: this.line, col: this.col };
+          }
+
+          tokenize() {
+            const tokens = [];
+            
+            while (this.pos < this.code.length) {
+              this.skipWhitespace();
+              this.skipComment();
+              
+              if (this.pos >= this.code.length) break;
+              
+              const ch = this.peek();
+              
+              if (this.isDigit(ch)) {
+                tokens.push(this.readNumber());
+              } else if (this.isAlpha(ch)) {
+                tokens.push(this.readIdentifier());
+              } else {
+                const operators = {
+                  '+': 'PLUS', '-': 'MINUS', '*': 'STAR', '/': 'SLASH', '%': 'MOD',
+                  '(': 'LPAREN', ')': 'RPAREN', '{': 'LBRACE', '}': 'RBRACE',
+                  ';': 'SEMICOLON', '=': 'ASSIGN',
+                  '<': 'LT', '>': 'GT', '!': 'NOT'
+                };
+                
+                if (ch === '=' && this.code[this.pos + 1] === '=') {
+                  this.advance(); this.advance();
+                  tokens.push({ type: 'EQ', value: '==', line: this.line, col: this.col });
+                } else if (ch === '!' && this.code[this.pos + 1] === '=') {
+                  this.advance(); this.advance();
+                  tokens.push({ type: 'NE', value: '!=', line: this.line, col: this.col });
+                } else if (ch === '<' && this.code[this.pos + 1] === '=') {
+                  this.advance(); this.advance();
+                  tokens.push({ type: 'LE', value: '<=', line: this.line, col: this.col });
+                } else if (ch === '>' && this.code[this.pos + 1] === '=') {
+                  this.advance(); this.advance();
+                  tokens.push({ type: 'GE', value: '>=', line: this.line, col: this.col });
+                } else if (operators[ch]) {
+                  const token = { type: operators[ch], value: ch, line: this.line, col: this.col };
+                  this.advance();
+                  tokens.push(token);
+                } else {
+                  throw new Error(`Carácter inesperado '${ch}' en línea ${this.line}:${this.col}`);
+                }
+              }
+            }
+            
+            tokens.push({ type: 'EOF', value: null, line: this.line, col: this.col });
+            return tokens;
+          }
+        }
+
+        // ==================== ANALIZADOR SINTÁCTICO ====================
+        class Parser {
+          constructor(tokens) {
+            this.tokens = tokens;
+            this.pos = 0;
+          }
+
+          peek() {
+            return this.tokens[this.pos];
+          }
+
+          advance() {
+            return this.tokens[this.pos++];
+          }
+
+          expect(type) {
+            const token = this.advance();
+            if (token.type !== type) {
+              throw new Error(`Se esperaba ${type}, se encontró ${token.type} en línea ${token.line}`);
+            }
+            return token;
+          }
+
+          parse() {
+            const statements = [];
+            while (this.peek().type !== 'EOF') {
+              statements.push(this.statement());
+            }
+            return { type: 'Program', body: statements };
+          }
+
+          statement() {
+            const token = this.peek();
+            
+            if (token.type === 'VAR') {
+              return this.varDeclaration();
+            } else if (token.type === 'IF') {
+              return this.ifStatement();
+            } else if (token.type === 'WHILE') {
+              return this.whileStatement();
+            } else if (token.type === 'PRINT') {
+              return this.printStatement();
+            } else if (token.type === 'IDENTIFIER') {
+              return this.assignment();
+            } else if (token.type === 'LBRACE') {
+              return this.block();
+            } else {
+              throw new Error(`Statement inesperado en línea ${token.line}`);
+            }
+          }
+
+          varDeclaration() {
+            this.expect('VAR');
+            const name = this.expect('IDENTIFIER').value;
+            this.expect('ASSIGN');
+            const init = this.expression();
+            this.expect('SEMICOLON');
+            return { type: 'VarDeclaration', name, init };
+          }
+
+          assignment() {
+            const name = this.expect('IDENTIFIER').value;
+            this.expect('ASSIGN');
+            const value = this.expression();
+            this.expect('SEMICOLON');
+            return { type: 'Assignment', name, value };
+          }
+
+          ifStatement() {
+            this.expect('IF');
+            this.expect('LPAREN');
+            const condition = this.expression();
+            this.expect('RPAREN');
+            const thenBranch = this.statement();
+            let elseBranch = null;
+            if (this.peek().type === 'ELSE') {
+              this.advance();
+              elseBranch = this.statement();
+            }
+            return { type: 'IfStatement', condition, thenBranch, elseBranch };
+          }
+
+          whileStatement() {
+            this.expect('WHILE');
+            this.expect('LPAREN');
+            const condition = this.expression();
+            this.expect('RPAREN');
+            const body = this.statement();
+            return { type: 'WhileStatement', condition, body };
+          }
+
+          printStatement() {
+            this.expect('PRINT');
+            this.expect('LPAREN');
+            const value = this.expression();
+            this.expect('RPAREN');
+            this.expect('SEMICOLON');
+            return { type: 'PrintStatement', value };
+          }
+
+          block() {
+            this.expect('LBRACE');
+            const statements = [];
+            while (this.peek().type !== 'RBRACE' && this.peek().type !== 'EOF') {
+              statements.push(this.statement());
+            }
+            this.expect('RBRACE');
+            return { type: 'Block', statements };
+          }
+
+          expression() {
+            return this.comparison();
+          }
+
+          comparison() {
+            let left = this.term();
+            
+            while (['LT', 'GT', 'LE', 'GE', 'EQ', 'NE'].includes(this.peek().type)) {
+              const op = this.advance().type;
+              const right = this.term();
+              left = { type: 'BinaryOp', op, left, right };
+            }
+            
+            return left;
+          }
+
+          term() {
+            let left = this.factor();
+            
+            while (['PLUS', 'MINUS'].includes(this.peek().type)) {
+              const op = this.advance().type;
+              const right = this.factor();
+              left = { type: 'BinaryOp', op, left, right };
+            }
+            
+            return left;
+          }
+
+          factor() {
+            let left = this.primary();
+            
+            while (['STAR', 'SLASH', 'MOD'].includes(this.peek().type)) {
+              const op = this.advance().type;
+              const right = this.primary();
+              left = { type: 'BinaryOp', op, left, right };
+            }
+            
+            return left;
+          }
+
+          primary() {
+            const token = this.peek();
+            
+            if (token.type === 'NUMBER') {
+              this.advance();
+              return { type: 'Number', value: token.value };
+            } else if (token.type === 'IDENTIFIER') {
+              this.advance();
+              return { type: 'Identifier', name: token.value };
+            } else if (token.type === 'LPAREN') {
+              this.advance();
+              const expr = this.expression();
+              this.expect('RPAREN');
+              return expr;
+            } else {
+              throw new Error(`Expresión inesperada en línea ${token.line}`);
+            }
+          }
+        }
+
+        // ==================== ANALIZADOR SEMÁNTICO ====================
+        class SemanticAnalyzer {
+          constructor(ast) {
+            this.ast = ast;
+            this.variables = new Set();
+          }
+
+          analyze() {
+            this.analyzeNode(this.ast);
+          }
+
+          analyzeNode(node) {
+            if (!node) return;
+            
+            switch (node.type) {
+              case 'Program':
+                node.body.forEach(stmt => this.analyzeNode(stmt));
+                break;
+              case 'VarDeclaration':
+                this.variables.add(node.name);
+                this.analyzeNode(node.init);
+                break;
+              case 'Assignment':
+                if (!this.variables.has(node.name)) {
+                  throw new Error(`Variable '${node.name}' no declarada`);
+                }
+                this.analyzeNode(node.value);
+                break;
+              case 'Identifier':
+                if (!this.variables.has(node.name)) {
+                  throw new Error(`Variable '${node.name}' no declarada`);
+                }
+                break;
+              case 'BinaryOp':
+                this.analyzeNode(node.left);
+                this.analyzeNode(node.right);
+                break;
+              case 'IfStatement':
+                this.analyzeNode(node.condition);
+                this.analyzeNode(node.thenBranch);
+                this.analyzeNode(node.elseBranch);
+                break;
+              case 'WhileStatement':
+                this.analyzeNode(node.condition);
+                this.analyzeNode(node.body);
+                break;
+              case 'PrintStatement':
+                this.analyzeNode(node.value);
+                break;
+              case 'Block':
+                node.statements.forEach(stmt => this.analyzeNode(stmt));
+                break;
+            }
+          }
+        }
+
+        // ==================== GENERADOR DE BYTECODE ====================
+        class CodeGenerator {
+          constructor(ast) {
+            this.ast = ast;
+            this.code = [];
+          }
+
+          emit(instruction, operand = null) {
+            this.code.push({ op: instruction, operand });
+          }
+
+          generate() {
+            this.generateNode(this.ast);
+            this.emit('HALT');
+            return this.code;
+          }
+
+          generateNode(node) {
+            if (!node) return;
+            
+            switch (node.type) {
+              case 'Program':
+                node.body.forEach(stmt => this.generateNode(stmt));
+                break;
+              case 'VarDeclaration':
+                this.generateNode(node.init);
+                this.emit('STORE', node.name);
+                break;
+              case 'Assignment':
+                this.generateNode(node.value);
+                this.emit('STORE', node.name);
+                break;
+              case 'Number':
+                this.emit('PUSH', node.value);
+                break;
+              case 'Identifier':
+                this.emit('LOAD', node.name);
+                break;
+              case 'BinaryOp':
+                this.generateNode(node.left);
+                this.generateNode(node.right);
+                const opMap = {
+                  'PLUS': 'ADD', 'MINUS': 'SUB', 'STAR': 'MUL', 'SLASH': 'DIV', 'MOD': 'MOD',
+                  'LT': 'LT', 'GT': 'GT', 'LE': 'LE', 'GE': 'GE', 'EQ': 'EQ', 'NE': 'NE'
+                };
+                this.emit(opMap[node.op]);
+                break;
+              case 'PrintStatement':
+                this.generateNode(node.value);
+                this.emit('PRINT');
+                break;
+              case 'IfStatement':
+                this.generateNode(node.condition);
+                const elseLabel = this.code.length + 1;
+                this.emit('JZ', null);
+                const jzIndex = this.code.length - 1;
+                this.generateNode(node.thenBranch);
+                if (node.elseBranch) {
+                  const endLabel = this.code.length + 1;
+                  this.emit('JMP', null);
+                  const jmpIndex = this.code.length - 1;
+                  this.code[jzIndex].operand = this.code.length;
+                  this.generateNode(node.elseBranch);
+                  this.code[jmpIndex].operand = this.code.length;
+                } else {
+                  this.code[jzIndex].operand = this.code.length;
+                }
+                break;
+              case 'WhileStatement':
+                const loopStart = this.code.length;
+                this.generateNode(node.condition);
+                this.emit('JZ', null);
+                const jzIdx = this.code.length - 1;
+                this.generateNode(node.body);
+                this.emit('JMP', loopStart);
+                this.code[jzIdx].operand = this.code.length;
+                break;
+              case 'Block':
+                node.statements.forEach(stmt => this.generateNode(stmt));
+                break;
+            }
+          }
+        }
+
+        // ==================== MÁQUINA VIRTUAL ====================
+        class VirtualMachine {
+          constructor(bytecode, onStep) {
+            this.bytecode = bytecode;
+            this.pc = 0;
+            this.stack = [];
+            this.variables = {};
+            this.output = [];
+            this.halted = false;
+            this.onStep = onStep;
+          }
+
+          step() {
+            if (this.halted || this.pc >= this.bytecode.length) {
+              this.halted = true;
+              return false;
+            }
+
+            const instruction = this.bytecode[this.pc];
+            const { op, operand } = instruction;
+
+            this.onStep({
+              pc: this.pc,
+              instruction: `${op}${operand !== null ? ' ' + operand : ''}`,
+              stack: [...this.stack],
+              variables: {...this.variables}
+            });
+
+            switch (op) {
+              case 'PUSH':
+                this.stack.push(operand);
+                break;
+              case 'POP':
+                this.stack.pop();
+                break;
+              case 'LOAD':
+                this.stack.push(this.variables[operand] || 0);
+                break;
+              case 'STORE':
+                this.variables[operand] = this.stack.pop();
+                break;
+              case 'ADD':
+                const b = this.stack.pop();
+                const a = this.stack.pop();
+                this.stack.push(a + b);
+                break;
+              case 'SUB':
+                const b2 = this.stack.pop();
+                const a2 = this.stack.pop();
+                this.stack.push(a2 - b2);
+                break;
+              case 'MUL':
+                const b3 = this.stack.pop();
+                const a3 = this.stack.pop();
+                this.stack.push(a3 * b3);
+                break;
+              case 'DIV':
+                const b4 = this.stack.pop();
+                const a4 = this.stack.pop();
+                if (b4 === 0) throw new Error('División por cero');
+                this.stack.push(Math.floor(a4 / b4));
+                break;
+              case 'MOD':
+                const b5 = this.stack.pop();
+                const a5 = this.stack.pop();
+                this.stack.push(a5 % b5);
+                break;
+              case 'LT':
+                const b6 = this.stack.pop();
+                const a6 = this.stack.pop();
+                this.stack.push(a6 < b6 ? 1 : 0);
+                break;
+              case 'GT':
+                const b7 = this.stack.pop();
+                const a7 = this.stack.pop();
+                this.stack.push(a7 > b7 ? 1 : 0);
+                break;
+              case 'LE':
+                const b8 = this.stack.pop();
+                const a8 = this.stack.pop();
+                this.stack.push(a8 <= b8 ? 1 : 0);
+                break;
+              case 'GE':
+                const b9 = this.stack.pop();
+                const a9 = this.stack.pop();
+                this.stack.push(a9 >= b9 ? 1 : 0);
+                break;
+              case 'EQ':
+                const b10 = this.stack.pop();
+                const a10 = this.stack.pop();
+                this.stack.push(a10 === b10 ? 1 : 0);
+                break;
+              case 'NE':
+                const b11 = this.stack.pop();
+                const a11 = this.stack.pop();
+                this.stack.push(a11 !== b11 ? 1 : 0);
+                break;
+              case 'JMP':
+                this.pc = operand - 1;
+                break;
+              case 'JZ':
+                if (this.stack.pop() === 0) {
+                  this.pc = operand - 1;
+                }
+                break;
+              case 'JNZ':
+                if (this.stack.pop() !== 0) {
+                  this.pc = operand - 1;
+                }
+                break;
+              case 'PRINT':
+                this.output.push(this.stack[this.stack.length - 1]);
+                break;
+              case 'HALT':
+                this.halted = true;
+                return false;
+            }
+
+            this.pc++;
+            return !this.halted;
+          }
+
+          run() {
+            while (this.step());
+            return this.output;
+          }
+        }
+
+        // ==================== EJEMPLOS ====================
+        const examples = {
+          fibonacci: `var n = 10;
+var a = 0;
+var b = 1;
+var i = 0;
+
+print(a);
+print(b);
+
+while (i < n) {
+  var temp = a + b;
+  a = b;
+  b = temp;
+  print(temp);
+  i = i + 1;
+}`,
+          
+          factorial: `var n = 5;
+var result = 1;
+var i = 1;
+
+while (i <= n) {
+  result = result * i;
+  i = i + 1;
+}
+
+print(result);`,
+          
+          primes: `var n = 2;
+
+while (n <= 20) {
+  var isPrime = 1;
+  var i = 2;
+  
+  while (i < n) {
+    var mod = n % i;
+    if (mod == 0) {
+      isPrime = 0;
+    }
+    i = i + 1;
+  }
+  
+  if (isPrime == 1) {
+    print(n);
+  }
+  
+  n = n + 1;
+}`,
+          
+          sum: `var sum = 0;
+var i = 1;
+
+while (i <= 100) {
+  sum = sum + i;
+  i = i + 1;
+}
+
+print(sum);`,
+          
+          conditional: `var x = 15;
+
+if (x > 10) {
+  print(1);
+} else {
+  print(0);
+}
+
+var y = 5;
+if (y < 10) {
+  print(100);
+}`
+        };
+
+        // ==================== COMPONENTE PRINCIPAL ====================
+        function CompilerVM() {
+          const [code, setCode] = useState(examples.fibonacci);
+          const [bytecode, setBytecode] = useState([]);
+          const [output, setOutput] = useState([]);
+          const [error, setError] = useState('');
+          const [trace, setTrace] = useState([]);
+          const [activeTab, setActiveTab] = useState('code');
+
+          const compile = () => {
+            try {
+              setError('');
+              setOutput([]);
+              setTrace([]);
+              
+              const lexer = new Lexer(code);
+              const tokens = lexer.tokenize();
+              
+              const parser = new Parser(tokens);
+              const ast = parser.parse();
+              
+              const analyzer = new SemanticAnalyzer(ast);
+              analyzer.analyze();
+              
+              const generator = new CodeGenerator(ast);
+              const bc = generator.generate();
+              
+              setBytecode(bc);
+              setActiveTab('bytecode');
+              
+              return bc;
+            } catch (err) {
+              setError(err.message);
+              return null;
+            }
+          };
+
+          const run = () => {
+            const bc = bytecode.length > 0 ? bytecode : compile();
+            if (!bc) return;
+            
+            try {
+              const traceSteps = [];
+              
+              const vm = new VirtualMachine(bc, (step) => {
+                traceSteps.push(step);
+              });
+              
+              const result = vm.run();
+              setOutput(result);
+              setTrace(traceSteps);
+              setActiveTab('output');
+            } catch (err) {
+              setError(err.message);
+            }
+          };
+
+          return (
+            <div className="min-h-screen bg-gradient-to-br from-slate-900 to-slate-800 text-white p-6">
+              <div className="max-w-7xl mx-auto">
+                <div className="mb-8">
+                  <h1 className="text-4xl font-bold mb-2 bg-gradient-to-r from-blue-400 to-purple-500 bg-clip-text text-transparent">
+                    Compilador a Bytecode + Máquina Virtual
+                  </h1>
+                  <p className="text-slate-400">Compilador de: Darien Gonzalez, Alexandra Polo, Daniel Burgos, Luis Mercado, Angel Ariz</p>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+                  <div className="bg-slate-800 rounded-lg shadow-xl border border-slate-700">
+                    <div className="bg-slate-700 px-4 py-3 rounded-t-lg flex items-center justify-between">
+                      <span className="font-semibold">Editor de Código</span>
+                      <select 
+                        className="bg-slate-600 px-3 py-1 rounded text-sm"
+                        onChange={(e) => setCode(examples[e.target.value])}
+                      >
+                        <option value="fibonacci">Fibonacci</option>
+                        <option value="factorial">Factorial</option>
+                        <option value="primes">Primos</option>
+                        <option value="sum">Suma 1-100</option>
+                        <option value="conditional">Condicionales</option>
+                      </select>
+                    </div>
+                    <textarea
+                      value={code}
+                      onChange={(e) => setCode(e.target.value)}
+                      className="w-full h-96 bg-slate-900 text-green-300 font-mono p-4 resize-none focus:outline-none"
+                      spellCheck={false}
+                    />
+                    <div className="bg-slate-700 px-4 py-3 rounded-b-lg flex gap-3">
+                      <button
+                        onClick={compile}
+                        className="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded transition"
+                      >
+                        Compilar
+                      </button>
+                      <button
+                        onClick={run}
+                        className="bg-green-600 hover:bg-green-700 px-4 py-2 rounded transition"
+                      >
+                        Ejecutar
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-800 rounded-lg shadow-xl border border-slate-700">
+                    <div className="bg-slate-700 px-4 py-3 rounded-t-lg">
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => setActiveTab('bytecode')}
+                          className={`px-4 py-2 rounded transition ${activeTab === 'bytecode' ? 'bg-slate-600' : 'hover:bg-slate-600'}`}
+                        >
+                          Bytecode
+                        </button>
+                        <button
+                          onClick={() => setActiveTab('output')}
+                          className={`px-4 py-2 rounded transition ${activeTab === 'output' ? 'bg-slate-600' : 'hover:bg-slate-600'}`}
+                        >
+                          Salida
+                        </button>
+                        <button
+                          onClick={() => setActiveTab('trace')}
+                          className={`px-4 py-2 rounded transition ${activeTab === 'trace' ? 'bg-slate-600' : 'hover:bg-slate-600'}`}
+                        >
+                          Rastro
+                        </button>
+                      </div>
+                    </div>
+                    
+                    <div className="h-96 overflow-auto bg-slate-900 p-4">
+                      {error && (
+                        <div className="bg-red-900/30 border border-red-500 rounded p-3 mb-4">
+                          <p className="font-semibold text-red-400">Error</p>
+                          <p className="text-sm text-red-300">{error}</p>
+                        </div>
+                      )}
+
+                      {activeTab === 'bytecode' && (
+                        <div className="font-mono text-sm">
+                          {bytecode.length === 0 ? (
+                            <p className="text-slate-500">Compila el código para ver el bytecode...</p>
+                          ) : (
+                            <table className="w-full">
+                              <thead className="text-slate-400 border-b border-slate-700">
+                                <tr>
+                                  <th className="text-left py-2 px-2">PC</th>
+                                  <th className="text-left py-2 px-2">Instrucción</th>
+                                  <th className="text-left py-2 px-2">Operando</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {bytecode.map((instr, idx) => (
+                                  <tr key={idx} className="border-b border-slate-800 hover:bg-slate-800">
+                                    <td className="py-2 px-2 text-slate-400">{idx}</td>
+                                    <td className="py-2 px-2 text-blue-300">{instr.op}</td>
+                                    <td className="py-2 px-2 text-green-300">
+                                      {instr.operand !== null ? instr.operand : '-'}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          )}
+                        </div>
+                      )}
+
+                      {activeTab === 'output' && (
+                        <div>
+                          {output.length === 0 ? (
+                            <p className="text-slate-500">Ejecuta el programa para ver la salida...</p>
+                          ) : (
+                            <div className="bg-slate-800 rounded p-4 border border-slate-700">
+                              <p className="text-slate-400 text-sm mb-2">Salida del programa:</p>
+                              {output.map((val, idx) => (
+                                <div key={idx} className="font-mono text-lg text-cyan-300">
+                                  {val}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {activeTab === 'trace' && (
+                        <div>
+                          {trace.length === 0 ? (
+                            <p className="text-slate-500">Ejecuta el programa para ver el rastro...</p>
+                          ) : (
+                            <div className="space-y-3">
+                              {trace.map((step, idx) => (
+                                <div key={idx} className="bg-slate-800 rounded p-3 border border-slate-700">
+                                  <div className="flex items-center gap-3 mb-2">
+                                    <span className="text-purple-300 font-mono text-sm">PC: {step.pc}</span>
+                                    <span className="text-blue-300 font-mono text-sm font-semibold">
+                                      {step.instruction}
+                                    </span>
+                                  </div>
+                                  
+                                  <div className="grid grid-cols-2 gap-3 text-sm">
+                                    <div>
+                                      <p className="text-slate-400 mb-1">Stack:</p>
+                                      <div className="bg-slate-900 rounded p-2 font-mono text-green-300">
+                                        {step.stack.length === 0 ? '[]' : `[${step.stack.join(', ')}]`}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <p className="text-slate-400 mb-1">Variables:</p>
+                                      <div className="bg-slate-900 rounded p-2 font-mono text-yellow-300 text-xs">
+                                        {Object.keys(step.variables).length === 0 
+                                          ? '{}' 
+                                          : Object.entries(step.variables).map(([k, v]) => 
+                                              `${k}: ${v}`
+                                            ).join(', ')
+                                        }
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-slate-800 rounded-lg shadow-xl border border-slate-700 p-6">
+                  <h2 className="text-2xl font-bold mb-4 text-blue-400">📚 Documentación</h2>
+                  
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div>
+                      <h3 className="text-lg font-semibold mb-3 text-purple-400">Sintaxis</h3>
+                      <div className="bg-slate-900 rounded p-4 font-mono text-sm space-y-2">
+                        <div><span className="text-blue-300">var</span> <span className="text-yellow-300">nombre</span> = <span className="text-green-300">expresión</span>;</div>
+                        <div><span className="text-yellow-300">nombre</span> = <span className="text-green-300">expresión</span>;</div>
+                        <div><span className="text-blue-300">if</span> (<span className="text-green-300">condición</span>) {'{ ... }'}</div>
+                        <div><span className="text-blue-300">while</span> (<span className="text-green-300">condición</span>) {'{ ... }'}</div>
+                        <div><span className="text-blue-300">print</span>(<span className="text-green-300">expresión</span>);</div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <h3 className="text-lg font-semibold mb-3 text-purple-400">Operadores</h3>
+                      <div className="bg-slate-900 rounded p-4 space-y-2 text-sm">
+                        <div><span className="text-cyan-300">Aritméticos:</span> +, -, *, /, %</div>
+                        <div><span className="text-cyan-300">Comparación:</span> {'<'}, {'>'}, {'<='}, {'>='}, ==, !=</div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <h3 className="text-lg font-semibold mb-3 text-purple-400">Set de Instrucciones</h3>
+                      <div className="bg-slate-900 rounded p-4 font-mono text-xs space-y-1">
+                        <div><span className="text-blue-300">PUSH n</span> - Apila valor</div>
+                        <div><span className="text-blue-300">LOAD var</span> - Carga variable</div>
+                        <div><span className="text-blue-300">STORE var</span> - Almacena</div>
+                        <div><span className="text-blue-300">ADD/SUB/MUL/DIV/MOD</span> - Operaciones</div>
+                        <div><span className="text-blue-300">LT/GT/LE/GE/EQ/NE</span> - Comparaciones</div>
+                        <div><span className="text-blue-300">JMP addr</span> - Salto incondicional</div>
+                        <div><span className="text-blue-300">JZ addr</span> - Salto si cero</div>
+                        <div><span className="text-blue-300">PRINT</span> - Imprime</div>
+                        <div><span className="text-blue-300">HALT</span> - Detiene</div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <h3 className="text-lg font-semibold mb-3 text-purple-400">Arquitectura VM</h3>
+                      <div className="bg-slate-900 rounded p-4 text-sm space-y-2">
+                        <div><span className="text-cyan-300">Tipo:</span> Stack-based</div>
+                        <div><span className="text-cyan-300">PC:</span> Program Counter</div>
+                        <div><span className="text-cyan-300">Stack:</span> Pila de operandos</div>
+                        <div><span className="text-cyan-300">Variables:</span> Mapa nombre → valor</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        }
+
+        ReactDOM.render(<CompilerVM />, document.getElementById('root'));
+    </script>
+</body>
+</html>
